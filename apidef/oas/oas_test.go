@@ -400,6 +400,7 @@ func TestOAS_ExtractTo_ResetAPIDefinition(t *testing.T) {
 		"APIDefinition.AnalyticsPlugin.PluginPath",
 		"APIDefinition.AnalyticsPlugin.FuncName",
 		"APIDefinition.SecurityRequirements[0]",
+		"APIDefinition.SecurityRequirementScopes[0]",
 	}
 
 	assert.Equal(t, expectedFields, noOASSupportFields)

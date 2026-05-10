@@ -6,6 +6,7 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/TykTechnologies/tyk/apidef"
 )
@@ -1502,6 +1503,153 @@ func TestOAS_SecurityRequirements_RoundTrip(t *testing.T) {
 
 		// Single requirement (AND logic) doesn't need explicit SecurityRequirements
 		assert.Nil(t, extractedAPI.SecurityRequirements)
+	})
+}
+
+// TestOAS_SecurityScopes_RoundTrip pins that OAS Security Requirement
+// Objects preserve per-scheme scope arrays end-to-end through the
+// extract→fill cycle. The oauth2 scope-check middleware reads these
+// scopes from the OAS document to enforce required-scope coverage,
+// so dropping them would silently turn enforcement into a no-op.
+func TestOAS_SecurityScopes_RoundTrip(t *testing.T) {
+	buildOAS := func() OAS {
+		o := OAS{}
+		o.OpenAPI = "3.0.3"
+		o.Info = &openapi3.Info{Title: "scope-roundtrip", Version: "1.0"}
+		o.Paths = openapi3.NewPaths()
+		o.Components = &openapi3.Components{
+			SecuritySchemes: openapi3.SecuritySchemes{
+				"corpOAuth": &openapi3.SecuritySchemeRef{
+					Value: &openapi3.SecurityScheme{
+						Type: typeOAuth2,
+						Flows: &openapi3.OAuthFlows{
+							AuthorizationCode: &openapi3.OAuthFlow{
+								AuthorizationURL: "/oauth/authorize",
+								TokenURL:         "/oauth/token",
+								Scopes:           map[string]string{},
+							},
+						},
+					},
+				},
+				"jwtAuth": &openapi3.SecuritySchemeRef{
+					Value: &openapi3.SecurityScheme{
+						Type:         "http",
+						Scheme:       "bearer",
+						BearerFormat: "JWT",
+					},
+				},
+			},
+		}
+		o.Security = openapi3.SecurityRequirements{
+			{"jwtAuth": []string{}, "corpOAuth": []string{"api:access", "users:read"}},
+			{"jwtAuth": []string{}, "corpOAuth": []string{"admin"}},
+		}
+		o.SetTykExtension(&XTykAPIGateway{
+			Server: Server{
+				Authentication: &Authentication{
+					Enabled: true,
+					SecuritySchemes: SecuritySchemes{
+						"jwtAuth":   &JWT{Enabled: true, AuthSources: AuthSources{Header: &AuthSource{Enabled: true, Name: "Authorization"}}, SigningMethod: "rsa", Source: "anything", IdentityBaseField: "sub"},
+						"corpOAuth": &OAuth2{Enabled: true, ScopeCheck: &OAuth2ScopeCheck{Enabled: true, ScopeSource: OAuth2ScopeSourceGlobal}},
+					},
+				},
+			},
+		})
+		return o
+	}
+
+	t.Run("scopes survive extract→fill on an oauth2 scheme", func(t *testing.T) {
+		original := buildOAS()
+		var api apidef.APIDefinition
+		original.extractSecurityTo(&api)
+
+		require.NotEmpty(t, api.SecurityRequirementScopes,
+			"extractSecurityTo must populate SecurityRequirementScopes so scope arrays survive the round-trip")
+		require.Len(t, api.SecurityRequirementScopes, 2)
+		assert.Equal(t, []string{"api:access", "users:read"}, api.SecurityRequirementScopes[0]["corpOAuth"])
+		assert.Equal(t, []string{"admin"}, api.SecurityRequirementScopes[1]["corpOAuth"])
+
+		// Now fill back into a fresh OAS — the scope arrays must reappear verbatim.
+		var rebuilt OAS
+		rebuilt.OpenAPI = "3.0.3"
+		rebuilt.Info = &openapi3.Info{Title: "scope-roundtrip", Version: "1.0"}
+		rebuilt.Paths = openapi3.NewPaths()
+		rebuilt.Components = &openapi3.Components{SecuritySchemes: openapi3.SecuritySchemes{
+			"corpOAuth": original.Components.SecuritySchemes["corpOAuth"],
+			"jwtAuth":   original.Components.SecuritySchemes["jwtAuth"],
+		}}
+		rebuilt.SetTykExtension(&XTykAPIGateway{
+			Server: Server{Authentication: original.GetTykExtension().Server.Authentication},
+		})
+		rebuilt.fillSecurity(api)
+
+		require.Len(t, rebuilt.Security, 2,
+			"fillSecurity must emit one OAS Security Requirement per extracted requirement")
+		assert.Equal(t, []string{"api:access", "users:read"}, rebuilt.Security[0]["corpOAuth"],
+			"first alternative must restore its full scope array — losing scopes turns scope-check into a no-op")
+		assert.Equal(t, []string{"admin"}, rebuilt.Security[1]["corpOAuth"],
+			"second alternative must restore its scope")
+	})
+
+	t.Run("non-oauth schemes get empty scope arrays per OAS spec", func(t *testing.T) {
+		// OAS 3.0 §4.8.30.1: the scope list MUST be empty for security
+		// schemes other than oauth2 / openIdConnect. Even if upstream
+		// data nominally carries scopes for a JWT scheme, fill must
+		// emit the empty array.
+		original := buildOAS()
+		var api apidef.APIDefinition
+		original.extractSecurityTo(&api)
+
+		var rebuilt OAS
+		rebuilt.OpenAPI = "3.0.3"
+		rebuilt.Info = &openapi3.Info{Title: "scope-roundtrip", Version: "1.0"}
+		rebuilt.Paths = openapi3.NewPaths()
+		rebuilt.Components = &openapi3.Components{SecuritySchemes: openapi3.SecuritySchemes{
+			"corpOAuth": original.Components.SecuritySchemes["corpOAuth"],
+			"jwtAuth":   original.Components.SecuritySchemes["jwtAuth"],
+		}}
+		rebuilt.SetTykExtension(&XTykAPIGateway{
+			Server: Server{Authentication: original.GetTykExtension().Server.Authentication},
+		})
+		rebuilt.fillSecurity(api)
+
+		assert.Equal(t, []string{}, rebuilt.Security[0]["jwtAuth"],
+			"jwt scheme must emit an empty scope array — OAS forbids scopes on non-oauth schemes")
+	})
+
+	t.Run("legacy data without SecurityRequirementScopes falls back to empty scope arrays", func(t *testing.T) {
+		// Forward-compat: APIDefinition records written before this
+		// field existed have only SecurityRequirements set. Fill must
+		// still produce a valid OAS document (with empty scope arrays)
+		// rather than panic or drop the requirement entirely.
+		api := apidef.APIDefinition{
+			SecurityRequirements: [][]string{
+				{"jwtAuth", "corpOAuth"},
+			},
+		}
+		var rebuilt OAS
+		rebuilt.OpenAPI = "3.0.3"
+		rebuilt.Info = &openapi3.Info{Title: "legacy", Version: "1.0"}
+		rebuilt.Paths = openapi3.NewPaths()
+		rebuilt.Components = &openapi3.Components{SecuritySchemes: openapi3.SecuritySchemes{
+			"corpOAuth": &openapi3.SecuritySchemeRef{Value: &openapi3.SecurityScheme{Type: typeOAuth2,
+				Flows: &openapi3.OAuthFlows{AuthorizationCode: &openapi3.OAuthFlow{AuthorizationURL: "/oauth/authorize", TokenURL: "/oauth/token", Scopes: map[string]string{}}}}},
+			"jwtAuth": &openapi3.SecuritySchemeRef{Value: &openapi3.SecurityScheme{Type: "http", Scheme: "bearer"}},
+		}}
+		rebuilt.SetTykExtension(&XTykAPIGateway{
+			Server: Server{Authentication: &Authentication{
+				Enabled: true,
+				SecuritySchemes: SecuritySchemes{
+					"jwtAuth":   &JWT{Enabled: true},
+					"corpOAuth": &OAuth2{Enabled: true, ScopeCheck: &OAuth2ScopeCheck{Enabled: true}},
+				},
+			}},
+		})
+		require.NotPanics(t, func() { rebuilt.fillSecurity(api) })
+
+		require.Len(t, rebuilt.Security, 1)
+		assert.Equal(t, []string{}, rebuilt.Security[0]["jwtAuth"])
+		assert.Equal(t, []string{}, rebuilt.Security[0]["corpOAuth"])
 	})
 }
 
