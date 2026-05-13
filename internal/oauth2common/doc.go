@@ -1,8 +1,11 @@
-// Package oauth2common holds the pure-function helpers used by the
-// gateway-side oauth2 security scheme to read and reason about JWT
-// claims without depending on gateway concrete types.
+// Package oauth2common holds the pure-function helpers, error types,
+// and value types shared between the OSS-side oauth2 security scheme
+// in gateway/ (introspection, scope check, PRM) and the EE-only token
+// exchange runtime in ee/middleware/oauth2tokenexchange.
 //
-// The package depends only on apidef/oas, the JWT library, and the
-// standard library. The dependency arrow flows one direction:
-// gateway/ depends on oauth2common, never the reverse.
+// Nothing in this package touches the gateway or EE concrete types — by
+// design. The package depends only on apidef/oas, the JWT library, and
+// the standard library. This keeps the dependency arrow flowing one
+// direction: gateway/ and ee/middleware/oauth2tokenexchange/ both
+// depend on oauth2common, never the reverse.
 package oauth2common
